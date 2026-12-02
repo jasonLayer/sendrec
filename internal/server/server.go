@@ -408,23 +408,39 @@ func (s *Server) routes() {
 			r.Use(maxBodySize(64 * 1024))
 			// List accepts API key OR JWT
 			r.With(apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware), organization.Middleware(s.db)).Get("/", s.videoHandler.List)
-			// Delete accepts API key OR JWT, because retention is enforced by a
-			// machine. MajorGTM's updates-sweep purges media past its 90-day
-			// policy on a 2-minute cron, and a cron holds no user session. With
-			// JWT-only here, every purge answered 401 and nothing was ever
-			// deleted: measured 2026-12-02, ever_purged = 0 for every recording
-			// the product had taken, five of them 31-35 days past the deadline.
+			// MajorGTM fork change: Delete accepts API key OR JWT, because
+			// retention is enforced by a machine. updates-sweep purges media
+			// past its 90-day policy on a 2-minute cron, and a cron holds no
+			// user session. With JWT-only here every purge answered 401 and
+			// nothing was ever deleted: measured 2026-12-02, ever_purged = 0
+			// for every recording the product had taken.
 			//
-			// This widens the credential, NOT the permission. organization
-			// .Middleware still scopes the caller to its own org and
-			// RequireWriter still refuses a viewer, so a key deletes exactly
-			// what its own user could delete in the UI.
+			// This widens the credential, not the permission — but NOT via the
+			// middleware below, which is the easy thing to believe and wrong.
+			// organization.Middleware and organization.RequireWriter are BOTH
+			// pass-throughs when the caller sends no X-Organization-Id
+			// (organization/middleware.go:19-22 and :70-74). What actually
+			// scopes a credential-authenticated caller is the SQL in
+			// video_crud.go Delete: every branch binds either `user_id =
+			// $caller` or an org id taken from verified context, so no branch
+			// resolves a video by id alone. The middleware matters only for a
+			// caller that sends the header, and videodelete_apikey_test.go
+			// covers both shapes.
+			//
+			// CONSEQUENCE FOR THE CRON, and it is the whole deployment order:
+			// updates-sweep sends Authorization only, so it lands in the
+			// personal-context branch (`organization_id IS NULL`) while every
+			// recording it wants to purge is org-owned. It gets 404, and the
+			// sweep reads 404 as "already gone". MajorGTM must send
+			// X-Organization-Id and require a 204 BEFORE this is deployed.
 			r.With(
 				apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware),
 				organization.Middleware(s.db),
 				organization.RequireWriter,
 			).Delete("/{id}", s.videoHandler.Delete)
-			// All other endpoints require JWT
+			// All other endpoints require JWT. NOTE: DELETE /{id} is
+			// registered above instead (API key or JWT, with RequireWriter);
+			// POST /batch/delete below is deliberately still JWT-only.
 			r.Group(func(r chi.Router) {
 				r.Use(s.authHandler.Middleware)
 				r.Use(organization.Middleware(s.db))

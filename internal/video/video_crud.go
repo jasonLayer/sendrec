@@ -3,12 +3,14 @@ package video
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/sendrec/sendrec/internal/auth"
 	"github.com/sendrec/sendrec/internal/httputil"
 	"github.com/sendrec/sendrec/internal/organization"
@@ -565,7 +567,20 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	var title string
 	err := h.db.QueryRow(r.Context(), deleteQuery, deleteArgs...).Scan(&fileKey, &thumbnailKey, &webcamKey, &transcriptKey, &title)
 	if err != nil {
-		httputil.WriteError(w, http.StatusNotFound, "video not found")
+		// A missing row and a broken database are NOT the same answer. This
+		// used to collapse both into 404, which is safe for a person (they
+		// retry) and unsafe for a machine: MajorGTM's retention sweep reads
+		// 404 as "the object is already gone", stamps media_purged_at and
+		// nulls the row's share_token, and a row without a share_token is
+		// excluded from every future purge batch. So one connection reset
+		// during a tick marked media destroyed that was still in object
+		// storage, with no retry and no log line. 5xx is retried next tick.
+		if errors.Is(err, pgx.ErrNoRows) {
+			httputil.WriteError(w, http.StatusNotFound, "video not found")
+			return
+		}
+		slog.Error("video: delete query failed", "videoID", videoID, "error", err)
+		httputil.WriteError(w, http.StatusInternalServerError, "failed to delete video")
 		return
 	}
 

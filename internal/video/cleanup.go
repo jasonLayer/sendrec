@@ -10,7 +10,7 @@ import (
 
 func PurgeOrphanedFiles(ctx context.Context, db database.DBTX, storage ObjectStorage) {
 	rows, err := db.Query(ctx,
-		`SELECT file_key, thumbnail_key, transcript_key FROM videos
+		`SELECT file_key, thumbnail_key, webcam_key, transcript_key FROM videos
 		 WHERE status = 'deleted' AND file_purged_at IS NULL
 		 LIMIT 50`)
 	if err != nil {
@@ -22,8 +22,9 @@ func PurgeOrphanedFiles(ctx context.Context, db database.DBTX, storage ObjectSto
 	for rows.Next() {
 		var fileKey string
 		var thumbnailKey *string
+		var webcamKey *string
 		var transcriptKey *string
-		if err := rows.Scan(&fileKey, &thumbnailKey, &transcriptKey); err != nil {
+		if err := rows.Scan(&fileKey, &thumbnailKey, &webcamKey, &transcriptKey); err != nil {
 			slog.Error("cleanup: failed to scan file key", "error", err)
 			continue
 		}
@@ -34,6 +35,19 @@ func PurgeOrphanedFiles(ctx context.Context, db database.DBTX, storage ObjectSto
 		if thumbnailKey != nil {
 			if err := deleteWithRetry(ctx, storage, *thumbnailKey, 3); err != nil {
 				slog.Error("cleanup: failed to delete thumbnail", "key", *thumbnailKey, "error", err)
+			}
+		}
+		// webcam_key was missing from this loop while file_purged_at was
+		// stamped regardless, and a stamped row is never revisited — so a
+		// screen+camera recording kept its camera track forever. Handler
+		// .Delete does remove it, so this only bit when THIS loop was the
+		// actor: either Handler.Delete's goroutine returned early on a failed
+		// file delete (skipping both the webcam delete and the stamp), or the
+		// row was soft-deleted by StartRetentionWorker, which never touches
+		// storage at all.
+		if webcamKey != nil {
+			if err := deleteWithRetry(ctx, storage, *webcamKey, 3); err != nil {
+				slog.Error("cleanup: failed to delete webcam", "key", *webcamKey, "error", err)
 			}
 		}
 		if transcriptKey != nil {
