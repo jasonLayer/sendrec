@@ -408,6 +408,22 @@ func (s *Server) routes() {
 			r.Use(maxBodySize(64 * 1024))
 			// List accepts API key OR JWT
 			r.With(apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware), organization.Middleware(s.db)).Get("/", s.videoHandler.List)
+			// Delete accepts API key OR JWT, because retention is enforced by a
+			// machine. MajorGTM's updates-sweep purges media past its 90-day
+			// policy on a 2-minute cron, and a cron holds no user session. With
+			// JWT-only here, every purge answered 401 and nothing was ever
+			// deleted: measured 2026-12-02, ever_purged = 0 for every recording
+			// the product had taken, five of them 31-35 days past the deadline.
+			//
+			// This widens the credential, NOT the permission. organization
+			// .Middleware still scopes the caller to its own org and
+			// RequireWriter still refuses a viewer, so a key deletes exactly
+			// what its own user could delete in the UI.
+			r.With(
+				apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware),
+				organization.Middleware(s.db),
+				organization.RequireWriter,
+			).Delete("/{id}", s.videoHandler.Delete)
 			// All other endpoints require JWT
 			r.Group(func(r chi.Router) {
 				r.Use(s.authHandler.Middleware)
@@ -430,7 +446,6 @@ func (s *Server) routes() {
 					r.Post("/batch/folder", s.videoHandler.BatchSetFolder)
 					r.Post("/batch/tags", s.videoHandler.BatchSetTags)
 					r.Patch("/{id}", s.videoHandler.Update)
-					r.Delete("/{id}", s.videoHandler.Delete)
 					r.Post("/{id}/extend", s.videoHandler.Extend)
 					r.Post("/{id}/trim", s.videoHandler.Trim)
 					r.Post("/{id}/retranscribe", s.videoHandler.Retranscribe)
