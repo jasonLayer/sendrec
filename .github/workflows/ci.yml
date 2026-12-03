@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # `majorgtm` is the branch Railway builds and deploys for the MajorGTM
+    # capture sidecar, so it has to be covered here or the code that actually
+    # ships runs no checks at all. It was absent until 2026-12-02, which meant
+    # every test on the deploying path gated nothing.
+    branches: [main, majorgtm]
   pull_request:
-    branches: [main]
+    branches: [main, majorgtm]
   workflow_dispatch:
 
 permissions:

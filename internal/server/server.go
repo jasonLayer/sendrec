@@ -408,7 +408,59 @@ func (s *Server) routes() {
 			r.Use(maxBodySize(64 * 1024))
 			// List accepts API key OR JWT
 			r.With(apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware), organization.Middleware(s.db)).Get("/", s.videoHandler.List)
-			// All other endpoints require JWT
+			// MajorGTM fork change: Delete accepts API key OR JWT, because
+			// retention is enforced by a machine. updates-sweep purges media
+			// past its 90-day policy on a 2-minute cron, and a cron holds no
+			// user session. With JWT-only here every purge answered 401 and
+			// nothing was ever deleted: measured 2026-12-02, ever_purged = 0
+			// for every recording the product had taken.
+			//
+			// This widens the credential, not the permission — but NOT via the
+			// middleware below, which is the easy thing to believe and wrong.
+			// organization.Middleware and organization.RequireWriter are BOTH
+			// pass-throughs when the caller sends no X-Organization-Id
+			// (organization/middleware.go:19-22 and :70-74). What actually
+			// scopes a credential-authenticated caller is the SQL in
+			// video_crud.go Delete: every branch binds either `user_id =
+			// $caller` or an org id taken from verified context, so no branch
+			// resolves a video by id alone. The middleware matters only for a
+			// caller that sends the header, and videodelete_apikey_test.go
+			// covers both shapes.
+			//
+			// DEPLOYMENT ORDER IS LOAD-BEARING. Deployed on its own, this is
+			// WORSE than the bug it fixes. Today the sweep sends Authorization
+			// only, gets 401 because this route was JWT-only, and retries — a
+			// loud failure, which is the only reason production has never
+			// wrongly purged anything (`ever_purged = 0`, measured 2026-12-02).
+			// Accept the API key while the deployed caller still sends no
+			// X-Organization-Id and it lands in the personal-context branch
+			// (`organization_id IS NULL`) against org-owned recordings, gets
+			// 404, and the OLD caller reads 404 as "already gone": it stamps
+			// media_purged_at and nulls share_token, which excludes the row
+			// from every future purge batch. Twenty rows a tick, every two
+			// minutes, unrecoverable.
+			//
+			// So: deploy MajorGTM's Edge Functions FIRST, this second. The
+			// three-state answer below is what makes that order merely
+			// preferable rather than mandatory — a caller that has not been
+			// updated now gets 403, not 404, so it fails closed either way.
+			//
+			// WHAT A ZERO-ROW DELETE ANSWERS (video_crud.go explainFailedDelete):
+			//   403  live video, outside what this caller may delete
+			//   409  already soft-deleted, bytes NOT yet purged — retry later
+			//   404  no such video here, or deleted AND file_purged_at set
+			//   5xx  the diagnostic could not run; doubt, never "absent"
+			// Note 204 means the row is soft-deleted and byte deletion has
+			// BEGUN, not that it finished; file_purged_at is the only record of
+			// actual destruction.
+			r.With(
+				apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware),
+				organization.Middleware(s.db),
+				organization.RequireWriter,
+			).Delete("/{id}", s.videoHandler.Delete)
+			// All other endpoints require JWT. NOTE: DELETE /{id} is
+			// registered above instead (API key or JWT, with RequireWriter);
+			// POST /batch/delete below is deliberately still JWT-only.
 			r.Group(func(r chi.Router) {
 				r.Use(s.authHandler.Middleware)
 				r.Use(organization.Middleware(s.db))
@@ -430,7 +482,6 @@ func (s *Server) routes() {
 					r.Post("/batch/folder", s.videoHandler.BatchSetFolder)
 					r.Post("/batch/tags", s.videoHandler.BatchSetTags)
 					r.Patch("/{id}", s.videoHandler.Update)
-					r.Delete("/{id}", s.videoHandler.Delete)
 					r.Post("/{id}/extend", s.videoHandler.Extend)
 					r.Post("/{id}/trim", s.videoHandler.Trim)
 					r.Post("/{id}/retranscribe", s.videoHandler.Retranscribe)

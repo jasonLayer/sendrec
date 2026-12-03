@@ -32,6 +32,9 @@ type mockStorage struct {
 	deleteCalled           chan string
 	deleteCallCount        int
 	deleteFailUntil        int
+	// deleteFailKeys fails only the named keys, so a test can prove what
+	// happens when ONE of a recording's several objects refuses to delete.
+	deleteFailKeys         map[string]error
 	headSize               int64
 	headType               string
 	headErr                error
@@ -64,6 +67,9 @@ func (m *mockStorage) DeleteObject(_ context.Context, key string) error {
 	m.deleteCallCount++
 	if m.deleteCalled != nil {
 		m.deleteCalled <- key
+	}
+	if err, ok := m.deleteFailKeys[key]; ok {
+		return err
 	}
 	if m.deleteFailUntil > 0 && m.deleteCallCount <= m.deleteFailUntil {
 		return m.deleteErr
@@ -2030,6 +2036,14 @@ func TestDelete_VideoNotFound(t *testing.T) {
 	videoID := "nonexistent-id"
 
 	mock.ExpectQuery(`UPDATE videos SET status = 'deleted'`).
+		WithArgs(videoID, testUserID).
+		WillReturnError(pgx.ErrNoRows)
+	// Since 2026-12-02 a zero-row delete runs one diagnostic before answering,
+	// because "no rows" conflated genuinely-absent with refused and with
+	// deletion-still-pending, and MajorGTM's retention sweep reads a 404 as
+	// proof of destruction. No row in the caller's scope is still 404 — this
+	// test pins that the ordinary not-found answer did not change.
+	mock.ExpectQuery(`SELECT status, file_purged_at IS NOT NULL FROM videos`).
 		WithArgs(videoID, testUserID).
 		WillReturnError(pgx.ErrNoRows)
 

@@ -3,12 +3,14 @@ package video
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/sendrec/sendrec/internal/auth"
 	"github.com/sendrec/sendrec/internal/httputil"
 	"github.com/sendrec/sendrec/internal/organization"
@@ -537,6 +539,44 @@ func (h *Handler) Trim(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
+// explainFailedDelete turns a zero-row delete into an answer the caller can
+// act on, running exactly one extra query and only on the failure path.
+//
+//	403 — a live video the caller may not delete (member role, or another
+//	      user's recording). Retrying will not help until a human changes the
+//	      credential's role, so the caller must surface it, not stamp it.
+//	409 — already soft-deleted, bytes NOT yet purged. Deletion is in flight and
+//	      the cleanup loop still owns it; come back later.
+//	404 — no such video in the caller's scope, or deleted AND file_purged_at
+//	      set. The only state that means the media is actually gone.
+//	5xx — the diagnostic itself failed. A diagnostic exists to remove doubt, so
+//	      a broken one is doubt and must never answer 404.
+func (h *Handler) explainFailedDelete(w http.ResponseWriter, r *http.Request, videoID, query string, args []any) {
+	var status string
+	var bytesPurged bool
+	if err := h.db.QueryRow(r.Context(), query, args...).Scan(&status, &bytesPurged); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httputil.WriteError(w, http.StatusNotFound, "video not found")
+			return
+		}
+		slog.Error("video: delete diagnostic failed", "videoID", videoID, "error", err)
+		httputil.WriteError(w, http.StatusInternalServerError, "could not determine video state")
+		return
+	}
+
+	if status != "deleted" {
+		slog.Warn("video: delete refused, video is live but out of scope for this caller",
+			"videoID", videoID)
+		httputil.WriteError(w, http.StatusForbidden, "not permitted to delete this video")
+		return
+	}
+	if !bytesPurged {
+		httputil.WriteError(w, http.StatusConflict, "deletion already in progress")
+		return
+	}
+	httputil.WriteError(w, http.StatusNotFound, "video not found")
+}
+
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	userID := auth.UserIDFromContext(r.Context())
 	videoID := chi.URLParam(r, "id")
@@ -544,6 +584,18 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	orgID := auth.OrgIDFromContext(r.Context())
 	var deleteQuery string
 	var deleteArgs []any
+	// The diagnostic scope mirrors the delete scope's REACHABLE SET, not its
+	// permission: same org (or same personal space), without the per-user and
+	// status filters. That is what lets a zero-row delete be explained without
+	// turning this endpoint into an existence oracle for ids the caller could
+	// never see — the narrow answer the signed-playback gate in
+	// video_query.go:350 is also careful to give.
+	diagQuery := `SELECT status, file_purged_at IS NOT NULL FROM videos WHERE id = $1 AND user_id = $2 AND organization_id IS NULL`
+	diagArgs := []any{videoID, userID}
+	if orgID != "" {
+		diagQuery = `SELECT status, file_purged_at IS NOT NULL FROM videos WHERE id = $1 AND organization_id = $2`
+		diagArgs = []any{videoID, orgID}
+	}
 	if orgID != "" {
 		role := auth.OrgRoleFromContext(r.Context())
 		if organization.IsAdminOrOwner(role) {
@@ -565,7 +617,32 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	var title string
 	err := h.db.QueryRow(r.Context(), deleteQuery, deleteArgs...).Scan(&fileKey, &thumbnailKey, &webcamKey, &transcriptKey, &title)
 	if err != nil {
-		httputil.WriteError(w, http.StatusNotFound, "video not found")
+		// A missing row and a broken database are NOT the same answer. This
+		// used to collapse both into 404, which is safe for a person (they
+		// retry) and unsafe for a machine: MajorGTM's retention sweep reads
+		// 404 as "the object is already gone", stamps media_purged_at and
+		// nulls the row's share_token, and a row without a share_token is
+		// excluded from every future purge batch. So one connection reset
+		// during a tick marked media destroyed that was still in object
+		// storage, with no retry and no log line. 5xx is retried next tick.
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Zero rows is THREE different answers, and a machine caller has to
+			// be able to tell them apart. MajorGTM's retention sweep reads a
+			// 404 as proof of destruction: it stamps media_purged_at and nulls
+			// the row's share_token, and a row without a share_token is
+			// excluded from every future purge batch. So a 404 given for any
+			// reason other than "the media is gone" is unrecoverable.
+			//
+			// Note this handler returns 204 BEFORE the bytes are deleted — the
+			// storage deletes run in the detached goroutine below and stamp
+			// file_purged_at when they finish. file_purged_at is therefore the
+			// only column that means destroyed, which is why the diagnostic
+			// reports it instead of inferring from status alone.
+			h.explainFailedDelete(w, r, videoID, diagQuery, diagArgs)
+			return
+		}
+		slog.Error("video: delete query failed", "videoID", videoID, "error", err)
+		httputil.WriteError(w, http.StatusInternalServerError, "failed to delete video")
 		return
 	}
 
@@ -589,20 +666,35 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 			slog.Error("video: all delete retries failed", "key", fileKey, "error", err)
 			return
 		}
+		// Same rule as PurgeOrphanedFiles: file_purged_at is what retires the
+		// row from the cleanup loop's scan, so it is only written once every
+		// object is actually gone. Leaving it NULL is what hands the row to
+		// StartCleanupLoop to retry every 10 minutes — and that handoff is the
+		// only reason a failure here is survivable, since this goroutine dies
+		// with the process.
+		purgedEverything := true
 		if thumbnailKey != nil {
 			if err := deleteWithRetry(ctx, h.storage, *thumbnailKey, 3); err != nil {
 				slog.Error("video: thumbnail delete failed", "key", *thumbnailKey, "error", err)
+				purgedEverything = false
 			}
 		}
 		if webcamKey != nil {
 			if err := deleteWithRetry(ctx, h.storage, *webcamKey, 3); err != nil {
 				slog.Error("video: webcam delete failed", "key", *webcamKey, "error", err)
+				purgedEverything = false
 			}
 		}
 		if transcriptKey != nil {
 			if err := deleteWithRetry(ctx, h.storage, *transcriptKey, 3); err != nil {
 				slog.Error("video: transcript delete failed", "key", *transcriptKey, "error", err)
+				purgedEverything = false
 			}
+		}
+		if !purgedEverything {
+			slog.Warn("video: leaving file_purged_at NULL so the cleanup loop retries",
+				"key", fileKey)
+			return
 		}
 		if _, err := h.db.Exec(ctx,
 			`UPDATE videos SET file_purged_at = now() WHERE file_key = $1`,
