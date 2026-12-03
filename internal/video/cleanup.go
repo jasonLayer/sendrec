@@ -32,9 +32,17 @@ func PurgeOrphanedFiles(ctx context.Context, db database.DBTX, storage ObjectSto
 			slog.Error("cleanup: failed to delete file", "key", fileKey, "error", err)
 			continue
 		}
+		// EVERY object has to go before the row is stamped. The scan predicate
+		// is `file_purged_at IS NULL`, so the stamp is precisely what removes a
+		// row from this loop's retry set — stamping after a failed delete
+		// retires it with bytes still in storage and nothing ever comes back
+		// for them. That is the same mistake as marking media purged on a 404:
+		// a success marker written on an unproven outcome.
+		purgedEverything := true
 		if thumbnailKey != nil {
 			if err := deleteWithRetry(ctx, storage, *thumbnailKey, 3); err != nil {
 				slog.Error("cleanup: failed to delete thumbnail", "key", *thumbnailKey, "error", err)
+				purgedEverything = false
 			}
 		}
 		// webcam_key was missing from this loop while file_purged_at was
@@ -48,12 +56,19 @@ func PurgeOrphanedFiles(ctx context.Context, db database.DBTX, storage ObjectSto
 		if webcamKey != nil {
 			if err := deleteWithRetry(ctx, storage, *webcamKey, 3); err != nil {
 				slog.Error("cleanup: failed to delete webcam", "key", *webcamKey, "error", err)
+				purgedEverything = false
 			}
 		}
 		if transcriptKey != nil {
 			if err := deleteWithRetry(ctx, storage, *transcriptKey, 3); err != nil {
 				slog.Error("cleanup: failed to delete transcript", "key", *transcriptKey, "error", err)
+				purgedEverything = false
 			}
+		}
+		if !purgedEverything {
+			slog.Warn("cleanup: leaving row unstamped so the next pass retries it",
+				"key", fileKey)
+			continue
 		}
 		if _, err := db.Exec(ctx,
 			`UPDATE videos SET file_purged_at = now() WHERE file_key = $1`,

@@ -191,3 +191,108 @@ func TestPurgeOrphanedFiles_DeletesWebcamKey(t *testing.T) {
 		t.Errorf("expected the file and thumbnail deleted too, got %v", deleted)
 	}
 }
+
+// A partial failure must NOT stamp file_purged_at.
+//
+// The scan predicate is `file_purged_at IS NULL`, so the stamp is exactly what
+// removes a row from this loop's retry set. Stamping after one object failed to
+// delete therefore retires the row with bytes still in storage, and nothing
+// ever revisits it — the same shape as the MajorGTM bug this whole change is
+// about: a success marker written on an unproven outcome.
+//
+// Only the PRIMARY file key used to `continue`; thumbnail, webcam and
+// transcript failures fell through to the stamp. The webcam case is the one
+// that matters most, because it is the object this loop was just taught to
+// delete at all.
+func TestPurgeOrphanedFiles_DoesNotStampWhenWebcamDeleteFails(t *testing.T) {
+	mock, err := pgxmock.NewPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mock.Close()
+
+	webcam := "recordings/user-1/abc_webcam.webm"
+	storage := &mockStorage{
+		deleteFailKeys: map[string]error{webcam: errors.New("r2 503")},
+	}
+
+	mock.ExpectQuery(`SELECT file_key, thumbnail_key, webcam_key, transcript_key FROM videos`).
+		WillReturnRows(
+			pgxmock.NewRows([]string{"file_key", "thumbnail_key", "webcam_key", "transcript_key"}).
+				AddRow("recordings/user-1/abc.webm", (*string)(nil), &webcam, (*string)(nil)),
+		)
+	// The assertion is INVERTED on purpose. Simply omitting the ExpectExec
+	// proves nothing: pgxmock answers an unexpected Exec with an error, the
+	// code logs it and carries on, and the test passes whether or not the
+	// stamp was attempted. So the stamp IS expected here, and the test demands
+	// that the expectation go UNFULFILLED.
+	mock.ExpectExec(`UPDATE videos SET file_purged_at`).
+		WithArgs("recordings/user-1/abc.webm").
+		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+
+	PurgeOrphanedFiles(context.Background(), mock, storage)
+
+	if err := mock.ExpectationsWereMet(); err == nil {
+		t.Fatal("file_purged_at was stamped even though the webcam object failed to delete: " +
+			"the scan filters on file_purged_at IS NULL, so the row leaves the retry set " +
+			"forever with camera footage still in storage")
+	}
+}
+
+// The same rule for the transcript, so the fix is not special-cased to webcam.
+func TestPurgeOrphanedFiles_DoesNotStampWhenTranscriptDeleteFails(t *testing.T) {
+	mock, err := pgxmock.NewPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mock.Close()
+
+	transcript := "recordings/user-1/abc.vtt"
+	storage := &mockStorage{
+		deleteFailKeys: map[string]error{transcript: errors.New("r2 503")},
+	}
+
+	mock.ExpectQuery(`SELECT file_key, thumbnail_key, webcam_key, transcript_key FROM videos`).
+		WillReturnRows(
+			pgxmock.NewRows([]string{"file_key", "thumbnail_key", "webcam_key", "transcript_key"}).
+				AddRow("recordings/user-1/abc.webm", (*string)(nil), (*string)(nil), &transcript),
+		)
+	mock.ExpectExec(`UPDATE videos SET file_purged_at`).
+		WithArgs("recordings/user-1/abc.webm").
+		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+
+	PurgeOrphanedFiles(context.Background(), mock, storage)
+
+	if err := mock.ExpectationsWereMet(); err == nil {
+		t.Fatal("file_purged_at was stamped even though the transcript failed to delete")
+	}
+}
+
+// And the row must still be stamped when every object really did go, or the
+// loop would re-delete the same keys every 10 minutes forever.
+func TestPurgeOrphanedFiles_StampsWhenAllDeletesSucceed(t *testing.T) {
+	mock, err := pgxmock.NewPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mock.Close()
+
+	webcam := "recordings/user-1/abc_webcam.webm"
+	transcript := "recordings/user-1/abc.vtt"
+	storage := &mockStorage{}
+
+	mock.ExpectQuery(`SELECT file_key, thumbnail_key, webcam_key, transcript_key FROM videos`).
+		WillReturnRows(
+			pgxmock.NewRows([]string{"file_key", "thumbnail_key", "webcam_key", "transcript_key"}).
+				AddRow("recordings/user-1/abc.webm", (*string)(nil), &webcam, &transcript),
+		)
+	mock.ExpectExec(`UPDATE videos SET file_purged_at`).
+		WithArgs("recordings/user-1/abc.webm").
+		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+
+	PurgeOrphanedFiles(context.Background(), mock, storage)
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}

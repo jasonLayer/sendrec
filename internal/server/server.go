@@ -427,12 +427,32 @@ func (s *Server) routes() {
 			// caller that sends the header, and videodelete_apikey_test.go
 			// covers both shapes.
 			//
-			// CONSEQUENCE FOR THE CRON, and it is the whole deployment order:
-			// updates-sweep sends Authorization only, so it lands in the
-			// personal-context branch (`organization_id IS NULL`) while every
-			// recording it wants to purge is org-owned. It gets 404, and the
-			// sweep reads 404 as "already gone". MajorGTM must send
-			// X-Organization-Id and require a 204 BEFORE this is deployed.
+			// DEPLOYMENT ORDER IS LOAD-BEARING. Deployed on its own, this is
+			// WORSE than the bug it fixes. Today the sweep sends Authorization
+			// only, gets 401 because this route was JWT-only, and retries — a
+			// loud failure, which is the only reason production has never
+			// wrongly purged anything (`ever_purged = 0`, measured 2026-12-02).
+			// Accept the API key while the deployed caller still sends no
+			// X-Organization-Id and it lands in the personal-context branch
+			// (`organization_id IS NULL`) against org-owned recordings, gets
+			// 404, and the OLD caller reads 404 as "already gone": it stamps
+			// media_purged_at and nulls share_token, which excludes the row
+			// from every future purge batch. Twenty rows a tick, every two
+			// minutes, unrecoverable.
+			//
+			// So: deploy MajorGTM's Edge Functions FIRST, this second. The
+			// three-state answer below is what makes that order merely
+			// preferable rather than mandatory — a caller that has not been
+			// updated now gets 403, not 404, so it fails closed either way.
+			//
+			// WHAT A ZERO-ROW DELETE ANSWERS (video_crud.go explainFailedDelete):
+			//   403  live video, outside what this caller may delete
+			//   409  already soft-deleted, bytes NOT yet purged — retry later
+			//   404  no such video here, or deleted AND file_purged_at set
+			//   5xx  the diagnostic could not run; doubt, never "absent"
+			// Note 204 means the row is soft-deleted and byte deletion has
+			// BEGUN, not that it finished; file_purged_at is the only record of
+			// actual destruction.
 			r.With(
 				apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware),
 				organization.Middleware(s.db),

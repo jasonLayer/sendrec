@@ -239,3 +239,154 @@ func TestVideoDeleteReturns500OnDatabaseError(t *testing.T) {
 		t.Fatalf("expected 500 on a transient DB error, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+// ── The delete diagnostic: a 404 must mean "gone", nothing else ──────────────
+//
+// WHY THIS EXISTS. The UPDATE above carries `AND status != 'deleted'` on every
+// branch, so a zero-row result conflates three different worlds:
+//
+//   1. no such video                      -> genuinely absent
+//   2. live video, outside what you may delete (member role, someone else's
+//      recording) -> a refusal, and retrying will not help until a human
+//      changes the token's role
+//   3. already soft-deleted, bytes NOT yet removed from object storage
+//      -> deletion is in flight; the cleanup loop still owns it
+//
+// Collapsing all three into 404 is what let MajorGTM's sweep read "absent" as
+// "destroyed". It stamps media_purged_at and nulls share_token, and a row
+// without a share_token never returns to a purge batch — so a wrong 404 is
+// unrecoverable and the media outlives its deletion date with the ledger
+// claiming otherwise.
+//
+// Delete still returns 204 BEFORE the bytes are gone (the storage deletes run
+// in a detached goroutine and stamp file_purged_at when they finish), so
+// file_purged_at is the only column that means destroyed. The diagnostic
+// reports it rather than guessing.
+//
+// The diagnostic is deliberately scoped to what the caller could already
+// reach. An unscoped "does this id exist anywhere" answer would turn this
+// endpoint into an existence oracle for every recording in the system, which
+// is exactly what the signed-playback gate in video_query.go:350 refuses to
+// be. API keys here are self-serve, unscoped and never expire, so the narrow
+// answer is the right one.
+
+func purgeDiagnosticRow(status string, bytesPurged bool) *pgxmock.Rows {
+	return pgxmock.NewRows([]string{"status", "bytes_purged"}).AddRow(status, bytesPurged)
+}
+
+// World 2: the video is live and the caller may not delete it. A refusal, not
+// an absence — MajorGTM must retry rather than stamp.
+func TestVideoDeleteReturns403WhenVideoIsLiveButNotDeletable(t *testing.T) {
+	srv, mock := newServerWithDB(t)
+	mock.MatchExpectationsInOrder(false)
+
+	expectAPIKeyAuth(mock)
+	mock.ExpectQuery(`UPDATE videos SET status`).
+		WithArgs(testVideo, testUserID).
+		WillReturnError(pgx.ErrNoRows)
+	mock.ExpectQuery(`SELECT status, file_purged_at IS NOT NULL FROM videos`).
+		WithArgs(testVideo, testUserID).
+		WillReturnRows(purgeDiagnosticRow("ready", false))
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, deleteRequest(""))
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("a live video the caller cannot delete must be 403, not a bare 404 "+
+			"(404 is read as proof of destruction and permanently stamps the row); got %d body=%s",
+			rec.Code, rec.Body.String())
+	}
+}
+
+// World 3: already soft-deleted, bytes still present. Deletion is pending, so
+// the caller must come back — stamping now would record destruction that has
+// not happened.
+func TestVideoDeleteReturns409WhenDeletionIsStillPending(t *testing.T) {
+	srv, mock := newServerWithDB(t)
+	mock.MatchExpectationsInOrder(false)
+
+	expectAPIKeyAuth(mock)
+	mock.ExpectQuery(`UPDATE videos SET status`).
+		WithArgs(testVideo, testUserID).
+		WillReturnError(pgx.ErrNoRows)
+	mock.ExpectQuery(`SELECT status, file_purged_at IS NOT NULL FROM videos`).
+		WithArgs(testVideo, testUserID).
+		WillReturnRows(purgeDiagnosticRow("deleted", false))
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, deleteRequest(""))
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("a soft-deleted video whose bytes are not purged yet must be 409 so the "+
+			"caller retries; got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// World 1a: soft-deleted AND the bytes are gone. This is the only state that
+// justifies a 404, because file_purged_at is the record of actual destruction.
+func TestVideoDeleteReturns404WhenAlreadyDeletedAndPurged(t *testing.T) {
+	srv, mock := newServerWithDB(t)
+	mock.MatchExpectationsInOrder(false)
+
+	expectAPIKeyAuth(mock)
+	mock.ExpectQuery(`UPDATE videos SET status`).
+		WithArgs(testVideo, testUserID).
+		WillReturnError(pgx.ErrNoRows)
+	mock.ExpectQuery(`SELECT status, file_purged_at IS NOT NULL FROM videos`).
+		WithArgs(testVideo, testUserID).
+		WillReturnRows(purgeDiagnosticRow("deleted", true))
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, deleteRequest(""))
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("a deleted-and-purged video is genuinely gone and must be 404; got %d body=%s",
+			rec.Code, rec.Body.String())
+	}
+}
+
+// World 1b: no row at all in the caller's scope.
+func TestVideoDeleteReturns404WhenNoSuchVideo(t *testing.T) {
+	srv, mock := newServerWithDB(t)
+	mock.MatchExpectationsInOrder(false)
+
+	expectAPIKeyAuth(mock)
+	mock.ExpectQuery(`UPDATE videos SET status`).
+		WithArgs(testVideo, testUserID).
+		WillReturnError(pgx.ErrNoRows)
+	mock.ExpectQuery(`SELECT status, file_purged_at IS NOT NULL FROM videos`).
+		WithArgs(testVideo, testUserID).
+		WillReturnError(pgx.ErrNoRows)
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, deleteRequest(""))
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("an id with no row in the caller's scope is 404; got %d body=%s",
+			rec.Code, rec.Body.String())
+	}
+}
+
+// A broken database during the DIAGNOSTIC must not become a 404 either. The
+// diagnostic exists to remove doubt; a failed diagnostic is doubt, so it has
+// to answer 5xx and be retried, never "absent".
+func TestVideoDeleteReturns500WhenDiagnosticFails(t *testing.T) {
+	srv, mock := newServerWithDB(t)
+	mock.MatchExpectationsInOrder(false)
+
+	expectAPIKeyAuth(mock)
+	mock.ExpectQuery(`UPDATE videos SET status`).
+		WithArgs(testVideo, testUserID).
+		WillReturnError(pgx.ErrNoRows)
+	mock.ExpectQuery(`SELECT status, file_purged_at IS NOT NULL FROM videos`).
+		WithArgs(testVideo, testUserID).
+		WillReturnError(errors.New("connection reset by peer"))
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, deleteRequest(""))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("a diagnostic that could not run is doubt and must be 5xx, never 404; got %d body=%s",
+			rec.Code, rec.Body.String())
+	}
+}
